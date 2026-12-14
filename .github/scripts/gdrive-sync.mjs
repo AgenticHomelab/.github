@@ -54,10 +54,13 @@ async function main() {
     throw new Error('GDRIVE_SA_JSON is not valid JSON');
   }
 
-  const auth = new google.auth.GoogleAuth({
-    credentials,
-    scopes: ['https://www.googleapis.com/auth/drive'],
-  });
+  const auth =
+    credentials?.type === 'authorized_user'
+      ? google.auth.fromJSON(credentials)
+      : new google.auth.GoogleAuth({
+          credentials,
+          scopes: ['https://www.googleapis.com/auth/drive'],
+        });
   const drive = google.drive({ version: 'v3', auth });
 
   const fileName = `${sanitizeSegment(repoName)}--${sanitizeSegment(branchName)}.md`;
