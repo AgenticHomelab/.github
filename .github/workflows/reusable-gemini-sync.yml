@@ -41,8 +41,8 @@ jobs:
       - name: Checkout caller repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ inputs.sync_all_branches && 0 || 1 }}
-          persist-credentials: false
+          fetch-depth: 1
+          persist-credentials: ${{ inputs.sync_all_branches == true }}
 
       - name: Sparse-checkout gdrive-sync script
         uses: actions/checkout@v4
@@ -92,6 +92,8 @@ jobs:
           }
 
           if [[ "${SYNC_ALL_BRANCHES}" == "true" ]]; then
+            git fetch --no-tags --prune --depth=1 origin '+refs/heads/*:refs/remotes/origin/*' >/dev/null 2>&1
+            git config --local --unset-all 'http.https://github.com/.extraheader' >/dev/null 2>&1 || true
             mapfile -t branches < <(
               git for-each-ref --format='%(refname:short)' refs/remotes/origin \
                 | sed 's|^origin/||' \
