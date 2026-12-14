@@ -12,9 +12,19 @@ on:
         required: false
         type: string
         default: ''
+      sync_all_branches:
+        description: Sync all remote branches in the repository to Google Drive
+        required: false
+        type: boolean
+        default: false
+      skip_renovate:
+        description: Skip renovate/* branches when sync_all_branches is true
+        required: false
+        type: boolean
+        default: true
     secrets:
       GDRIVE_SA_JSON:
-        description: Google Drive service account JSON credentials
+        description: Google Drive credentials JSON (authorized_user or service_account)
         required: true
       GDRIVE_FOLDER_ID:
         description: Target Google Drive folder ID
@@ -26,11 +36,12 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout caller repository
         uses: actions/checkout@v4
         with:
+          fetch-depth: ${{ inputs.sync_all_branches && 0 || 1 }}
           persist-credentials: false
 
       - name: Sparse-checkout gdrive-sync script
@@ -48,28 +59,54 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Generate repository context markdown with repomix
+      - name: Install googleapis
         shell: bash
-        env:
-          REPOMIX_IGNORE: ${{ inputs.repomix_ignore }}
         run: |
           set -euo pipefail
-          ignore_patterns=".gemini-sync-tools/**"
-          if [[ -n "${REPOMIX_IGNORE}" ]]; then
-            ignore_patterns="${ignore_patterns},${REPOMIX_IGNORE}"
-          fi
-          npx --yes repomix --style markdown --output repo-context.md --ignore "${ignore_patterns}" >/dev/null
+          npm install --no-save --no-audit --no-fund --prefix .gemini-sync-tools googleapis >/dev/null
 
-      - name: Install googleapis and upload context to Google Drive
+      - name: Generate context and upload to Google Drive
         shell: bash
         env:
           GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           REPO_NAME: ${{ github.event.repository.name }}
           BRANCH_NAME: ${{ inputs.branch_name }}
+          REPOMIX_IGNORE: ${{ inputs.repomix_ignore }}
+          SYNC_ALL_BRANCHES: ${{ inputs.sync_all_branches }}
+          SKIP_RENOVATE: ${{ inputs.skip_renovate }}
           ACTION: upsert
           INPUT_FILE: repo-context.md
         run: |
           set -euo pipefail
-          npm install --no-save --no-audit --no-fund --prefix .gemini-sync-tools googleapis >/dev/null
-          node .gemini-sync-tools/.github/scripts/gdrive-sync.mjs
+          ignore_patterns=".gemini-sync-tools/**"
+          if [[ -n "${REPOMIX_IGNORE}" ]]; then
+            ignore_patterns="${ignore_patterns},${REPOMIX_IGNORE}"
+          fi
+
+          sync_branch() {
+            local branch="$1"
+            rm -f "${INPUT_FILE}"
+            npx --yes repomix --style markdown --output "${INPUT_FILE}" --ignore "${ignore_patterns}" >/dev/null
+            BRANCH_NAME="${branch}" node .gemini-sync-tools/.github/scripts/gdrive-sync.mjs
+          }
+
+          if [[ "${SYNC_ALL_BRANCHES}" == "true" ]]; then
+            mapfile -t branches < <(
+              git for-each-ref --format='%(refname:short)' refs/remotes/origin \
+                | sed 's|^origin/||' \
+                | grep -v '^HEAD$' \
+                | sort
+            )
+            for branch in "${branches[@]}"; do
+              if [[ "${SKIP_RENOVATE}" == "true" && "${branch}" == renovate/* ]]; then
+                echo "Skipping Renovate branch: ${branch}"
+                continue
+              fi
+              rm -f "${INPUT_FILE}"
+              git checkout --force --detach "refs/remotes/origin/${branch}" >/dev/null 2>&1
+              sync_branch "${branch}"
+            done
+          else
+            sync_branch "${BRANCH_NAME}"
+          fi
