@@ -1,0 +1,52 @@
+name: Reusable Gemini Context Cleanup
+
+on:
+  workflow_call:
+    inputs:
+      branch_name:
+        description: Deleted branch name to remove from Google Drive
+        required: true
+        type: string
+    secrets:
+      GDRIVE_SA_JSON:
+        description: Google Drive service account JSON credentials
+        required: true
+      GDRIVE_FOLDER_ID:
+        description: Target Google Drive folder ID
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Sparse-checkout gdrive-sync script
+        uses: actions/checkout@v4
+        with:
+          repository: AgenticHomelab/.github
+          path: .gemini-sync-tools
+          sparse-checkout: |
+            .github/scripts/gdrive-sync.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install googleapis and delete context from Google Drive
+        shell: bash
+        env:
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH_NAME: ${{ inputs.branch_name }}
+          ACTION: delete
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund --prefix .gemini-sync-tools googleapis >/dev/null
+          node .gemini-sync-tools/.github/scripts/gdrive-sync.mjs

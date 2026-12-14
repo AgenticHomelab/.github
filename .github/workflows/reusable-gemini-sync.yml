@@ -1,0 +1,75 @@
+name: Reusable Gemini Context Sync
+
+on:
+  workflow_call:
+    inputs:
+      branch_name:
+        description: Branch name to include in the synced Drive filename
+        required: true
+        type: string
+      repomix_ignore:
+        description: Optional comma-separated ignore patterns passed to repomix
+        required: false
+        type: string
+        default: ''
+    secrets:
+      GDRIVE_SA_JSON:
+        description: Google Drive service account JSON credentials
+        required: true
+      GDRIVE_FOLDER_ID:
+        description: Target Google Drive folder ID
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Sparse-checkout gdrive-sync script
+        uses: actions/checkout@v4
+        with:
+          repository: AgenticHomelab/.github
+          path: .gemini-sync-tools
+          sparse-checkout: |
+            .github/scripts/gdrive-sync.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate repository context markdown with repomix
+        shell: bash
+        env:
+          REPOMIX_IGNORE: ${{ inputs.repomix_ignore }}
+        run: |
+          set -euo pipefail
+          ignore_patterns=".gemini-sync-tools/**"
+          if [[ -n "${REPOMIX_IGNORE}" ]]; then
+            ignore_patterns="${ignore_patterns},${REPOMIX_IGNORE}"
+          fi
+          npx --yes repomix --style markdown --output repo-context.md --ignore "${ignore_patterns}" >/dev/null
+
+      - name: Install googleapis and upload context to Google Drive
+        shell: bash
+        env:
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH_NAME: ${{ inputs.branch_name }}
+          ACTION: upsert
+          INPUT_FILE: repo-context.md
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund --prefix .gemini-sync-tools googleapis >/dev/null
+          node .gemini-sync-tools/.github/scripts/gdrive-sync.mjs
