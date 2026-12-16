@@ -18,7 +18,7 @@ on:
         type: boolean
         default: false
       skip_renovate:
-        description: Skip renovate/* branches when sync_all_branches is true
+        description: Skip renovate/* branches during sync
         required: false
         type: boolean
         default: true
@@ -39,13 +39,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout caller repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 1
           persist-credentials: ${{ inputs.sync_all_branches == true }}
 
       - name: Sparse-checkout gdrive-sync script
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: AgenticHomelab/.github
           path: .gemini-sync-tools
@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
 
@@ -110,5 +110,9 @@ jobs:
               sync_branch "${branch}"
             done
           else
+            if [[ "${SKIP_RENOVATE}" == "true" && "${BRANCH_NAME}" == renovate/* ]]; then
+              echo "Skipping Renovate branch: ${BRANCH_NAME}"
+              exit 0
+            fi
             sync_branch "${BRANCH_NAME}"
           fi
