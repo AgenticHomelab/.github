@@ -20,14 +20,23 @@ permissions:
 
 jobs:
   cleanup:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, homelab-ci]
     timeout-minutes: 10
     steps:
+      - name: Create temporary workspace
+        id: work
+        shell: bash
+        run: |
+          dir=$(mktemp -d "$GITHUB_WORKSPACE/.gemini-XXXXXXXX")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "TMPDIR=$dir" >> "$GITHUB_ENV"
+          echo "NPM_CONFIG_CACHE=$dir/npm-cache" >> "$GITHUB_ENV"
+
       - name: Sparse-checkout gdrive-sync script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: AgenticHomelab/.github
-          path: .gemini-sync-tools
+          path: ${{ steps.work.outputs.dir }}/tools
           sparse-checkout: |
             .github/scripts/gdrive-sync.mjs
           sparse-checkout-cone-mode: false
@@ -37,16 +46,27 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
+          package-manager-cache: false
 
-      - name: Install googleapis and delete context from Google Drive
+      - name: Install googleapis
         shell: bash
+        working-directory: ${{ steps.work.outputs.dir }}/tools
+        run: npm install --prefix . --ignore-scripts --no-save --no-audit --no-fund googleapis@191.0.0
+
+      - name: Delete context from Google Drive
+        shell: bash
+        working-directory: ${{ steps.work.outputs.dir }}/tools
         env:
           GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           REPO_NAME: ${{ github.event.repository.name }}
           BRANCH_NAME: ${{ inputs.branch_name }}
           ACTION: delete
-        run: |
-          set -euo pipefail
-          npm install --no-save --no-audit --no-fund --prefix .gemini-sync-tools googleapis >/dev/null
-          node .gemini-sync-tools/.github/scripts/gdrive-sync.mjs
+        run: node .github/scripts/gdrive-sync.mjs
+
+      - name: Remove temporary workspace
+        if: always() && steps.work.outputs.dir != ''
+        shell: bash
+        env:
+          WORK_DIR: ${{ steps.work.outputs.dir }}
+        run: rm -rf -- "${WORK_DIR:?}"
