@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: true
+      runner_label:
+        description: Self-hosted runner label for Gemini sync/cleanup jobs
+        type: string
+        required: false
+        default: homelab-ci
     secrets:
       GDRIVE_SA_JSON:
         description: Google Drive credentials JSON (authorized_user or service_account)
@@ -35,7 +40,7 @@ permissions:
 
 jobs:
   sync:
-    runs-on: [self-hosted, linux, x64, homelab-ci]
+    runs-on: [self-hosted, linux, x64, '${{ inputs.runner_label }}']
     timeout-minutes: 20
     steps:
       - name: Create temporary workspace
