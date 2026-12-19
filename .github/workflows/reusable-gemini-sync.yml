@@ -35,20 +35,31 @@ permissions:
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, homelab-ci]
     timeout-minutes: 20
     steps:
+      - name: Create temporary workspace
+        id: work
+        shell: bash
+        run: |
+          dir=$(mktemp -d "$GITHUB_WORKSPACE/.gemini-XXXXXXXX")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "TMPDIR=$dir" >> "$GITHUB_ENV"
+          echo "NPM_CONFIG_CACHE=$dir/npm-cache" >> "$GITHUB_ENV"
+
       - name: Checkout caller repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 1
-          persist-credentials: ${{ inputs.sync_all_branches == true }}
+          path: ${{ steps.work.outputs.dir }}/source
+          # Let checkout fetch all branches before it removes its credentials.
+          fetch-depth: ${{ inputs.sync_all_branches && '0' || '1' }}
+          persist-credentials: false
 
       - name: Sparse-checkout gdrive-sync script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: AgenticHomelab/.github
-          path: .gemini-sync-tools
+          path: ${{ steps.work.outputs.dir }}/tools
           sparse-checkout: |
             .github/scripts/gdrive-sync.mjs
           sparse-checkout-cone-mode: false
@@ -58,16 +69,19 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
+          package-manager-cache: false
 
-      - name: Install googleapis
+      - name: Install Repomix and googleapis
         shell: bash
-        run: |
-          set -euo pipefail
-          npm install --no-save --no-audit --no-fund --prefix .gemini-sync-tools googleapis >/dev/null
+        working-directory: ${{ steps.work.outputs.dir }}/tools
+        run: npm install --prefix . --ignore-scripts --no-save --no-audit --no-fund repomix@1.19.0 googleapis@191.0.0
 
       - name: Generate context and upload to Google Drive
         shell: bash
+        working-directory: ${{ steps.work.outputs.dir }}/source
         env:
+          HOME: ${{ steps.work.outputs.dir }}
+          TOOLS: ${{ steps.work.outputs.dir }}/tools
           GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           REPO_NAME: ${{ github.event.repository.name }}
@@ -76,36 +90,34 @@ jobs:
           SYNC_ALL_BRANCHES: ${{ inputs.sync_all_branches }}
           SKIP_RENOVATE: ${{ inputs.skip_renovate }}
           ACTION: upsert
-          INPUT_FILE: repo-context.md
+          INPUT_FILE: ${{ steps.work.outputs.dir }}/repo-context.md
         run: |
           set -euo pipefail
-          ignore_patterns=".gemini-sync-tools/**"
-          if [[ -n "${REPOMIX_IGNORE}" ]]; then
-            ignore_patterns="${ignore_patterns},${REPOMIX_IGNORE}"
+          # Only pass Drive credentials to the uploader.
+          export -n GDRIVE_SA_JSON GDRIVE_FOLDER_ID
+          args=(--style markdown --output "$INPUT_FILE")
+          if [[ -n "$REPOMIX_IGNORE" ]]; then
+            args+=(--ignore "$REPOMIX_IGNORE")
           fi
 
           sync_branch() {
             local branch="$1"
-            rm -f "${INPUT_FILE}"
-            npx --yes repomix --style markdown --output "${INPUT_FILE}" --ignore "${ignore_patterns}" >/dev/null
-            BRANCH_NAME="${branch}" node .gemini-sync-tools/.github/scripts/gdrive-sync.mjs
+            rm -f "$INPUT_FILE"
+            "$TOOLS/node_modules/.bin/repomix" "${args[@]}" >/dev/null
+            GDRIVE_SA_JSON="$GDRIVE_SA_JSON" GDRIVE_FOLDER_ID="$GDRIVE_FOLDER_ID" \
+              BRANCH_NAME="$branch" node "$TOOLS/.github/scripts/gdrive-sync.mjs"
           }
 
           if [[ "${SYNC_ALL_BRANCHES}" == "true" ]]; then
-            git fetch --no-tags --prune --depth=1 origin '+refs/heads/*:refs/remotes/origin/*' >/dev/null 2>&1
-            git config --local --unset-all 'http.https://github.com/.extraheader' >/dev/null 2>&1 || true
             mapfile -t branches < <(
-              git for-each-ref --format='%(refname:short)' refs/remotes/origin \
-                | sed 's|^origin/||' \
-                | grep -v '^HEAD$' \
-                | sort
+              git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin \
+                | grep -v '^HEAD$'
             )
             for branch in "${branches[@]}"; do
               if [[ "${SKIP_RENOVATE}" == "true" && "${branch}" == renovate/* ]]; then
                 echo "Skipping Renovate branch: ${branch}"
                 continue
               fi
-              rm -f "${INPUT_FILE}"
               git checkout --force --detach "refs/remotes/origin/${branch}" >/dev/null 2>&1
               sync_branch "${branch}"
             done
@@ -116,3 +128,10 @@ jobs:
             fi
             sync_branch "${BRANCH_NAME}"
           fi
+
+      - name: Remove temporary workspace
+        if: always() && steps.work.outputs.dir != ''
+        shell: bash
+        env:
+          WORK_DIR: ${{ steps.work.outputs.dir }}
+        run: rm -rf -- "${WORK_DIR:?}"
