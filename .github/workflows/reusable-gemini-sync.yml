@@ -28,8 +28,8 @@ on:
         required: false
         default: homelab-ci
     secrets:
-      GDRIVE_SA_JSON:
-        description: Google Drive credentials JSON (authorized_user or service_account)
+      GDRIVE_RCLONE_TOKEN:
+        description: Google Drive OAuth token JSON from `rclone authorize "drive"`
         required: true
       GDRIVE_FOLDER_ID:
         description: Target Google Drive folder ID
@@ -47,7 +47,9 @@ jobs:
         id: work
         shell: bash
         run: |
+          set -euo pipefail
           dir=$(mktemp -d "$GITHUB_WORKSPACE/.gemini-XXXXXXXX")
+          mkdir -p "$dir/bin" "$dir/tools"
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
           echo "TMPDIR=$dir" >> "$GITHUB_ENV"
           echo "NPM_CONFIG_CACHE=$dir/npm-cache" >> "$GITHUB_ENV"
@@ -60,26 +62,34 @@ jobs:
           fetch-depth: ${{ inputs.sync_all_branches && '0' || '1' }}
           persist-credentials: false
 
-      - name: Sparse-checkout gdrive-sync script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: AgenticHomelab/.github
-          path: ${{ steps.work.outputs.dir }}/tools
-          sparse-checkout: |
-            .github/scripts/gdrive-sync.mjs
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
       - name: Setup Node.js 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Install Repomix and googleapis
+      - name: Install Repomix
         shell: bash
         working-directory: ${{ steps.work.outputs.dir }}/tools
-        run: npm install --prefix . --ignore-scripts --no-save --no-audit --no-fund repomix@1.19.0 googleapis@191.0.0
+        run: npm install --prefix . --ignore-scripts --no-save --no-audit --no-fund repomix@1.19.0
+
+      - name: Install checksum-pinned rclone
+        shell: bash
+        env:
+          WORK_DIR: ${{ steps.work.outputs.dir }}
+          RCLONE_VERSION: v1.76.1
+          RCLONE_ARCHIVE_SHA256: 76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31 # pragma: allowlist secret
+        run: |
+          set -euo pipefail
+          archive="${WORK_DIR}/rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --tlsv1.2 \
+            "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip" \
+            --output "$archive"
+          printf '%s  %s\n' "$RCLONE_ARCHIVE_SHA256" "$archive" | sha256sum --check --status
+          unzip -j -q "$archive" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d "${WORK_DIR}/bin"
+          chmod 0755 "${WORK_DIR}/bin/rclone"
+          rm -f "$archive"
 
       - name: Generate context and upload to Google Drive
         shell: bash
@@ -87,30 +97,83 @@ jobs:
         env:
           HOME: ${{ steps.work.outputs.dir }}
           TOOLS: ${{ steps.work.outputs.dir }}/tools
-          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          RCLONE_BIN: ${{ steps.work.outputs.dir }}/bin/rclone
+          GDRIVE_RCLONE_TOKEN: ${{ secrets.GDRIVE_RCLONE_TOKEN }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           REPO_NAME: ${{ github.event.repository.name }}
           BRANCH_NAME: ${{ inputs.branch_name }}
           REPOMIX_IGNORE: ${{ inputs.repomix_ignore }}
           SYNC_ALL_BRANCHES: ${{ inputs.sync_all_branches }}
           SKIP_RENOVATE: ${{ inputs.skip_renovate }}
-          ACTION: upsert
           INPUT_FILE: ${{ steps.work.outputs.dir }}/repo-context.md
         run: |
           set -euo pipefail
-          # Only pass Drive credentials to the uploader.
-          export -n GDRIVE_SA_JSON GDRIVE_FOLDER_ID
+          shopt -s globasciiranges
+          export LC_ALL=C.UTF-8
+
+          # Keep Drive credentials out of child processes such as repomix.
+          export -n GDRIVE_RCLONE_TOKEN GDRIVE_FOLDER_ID
+
+          trim() {
+            local value="$1"
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            printf '%s' "$value"
+          }
+
+          sanitize_segment() {
+            local value="$1"
+            printf '%s' "${value//[^a-zA-Z0-9._-]/-}"
+          }
+
+          GDRIVE_RCLONE_TOKEN="$(trim "$GDRIVE_RCLONE_TOKEN")"
+          GDRIVE_FOLDER_ID="$(trim "$GDRIVE_FOLDER_ID")"
+          REPO_NAME="$(trim "$REPO_NAME")"
+          BRANCH_NAME="$(trim "$BRANCH_NAME")"
+
+          if [[ -z "$GDRIVE_RCLONE_TOKEN" ]]; then
+            echo "Missing required secret: GDRIVE_RCLONE_TOKEN" >&2
+            exit 1
+          fi
+          if [[ -z "$GDRIVE_FOLDER_ID" ]]; then
+            echo "Missing required secret: GDRIVE_FOLDER_ID" >&2
+            exit 1
+          fi
+          if [[ -z "$REPO_NAME" ]]; then
+            echo "Missing required environment variable: REPO_NAME" >&2
+            exit 1
+          fi
+
+          repo_segment="$(sanitize_segment "$REPO_NAME")"
+
           args=(--style markdown --output "$INPUT_FILE")
           if [[ -n "$REPOMIX_IGNORE" ]]; then
             args+=(--ignore "$REPOMIX_IGNORE")
           fi
 
           sync_branch() {
-            local branch="$1"
+            local branch branch_segment file_name
+            branch="$(trim "$1")"
+            if [[ -z "$branch" ]]; then
+              echo "Missing required branch name" >&2
+              exit 1
+            fi
+            branch_segment="$(sanitize_segment "$branch")"
+            file_name="${repo_segment}--${branch_segment}.md"
+
             rm -f "$INPUT_FILE"
             "$TOOLS/node_modules/.bin/repomix" "${args[@]}" >/dev/null
-            GDRIVE_SA_JSON="$GDRIVE_SA_JSON" GDRIVE_FOLDER_ID="$GDRIVE_FOLDER_ID" \
-              BRANCH_NAME="$branch" node "$TOOLS/.github/scripts/gdrive-sync.mjs"
+            if [[ ! -f "$INPUT_FILE" ]]; then
+              echo "Input file does not exist: $INPUT_FILE" >&2
+              exit 1
+            fi
+
+            RCLONE_CONFIG_GDRIVE_TYPE=drive \
+            RCLONE_CONFIG_GDRIVE_SCOPE=drive \
+            RCLONE_CONFIG_GDRIVE_TOKEN="$GDRIVE_RCLONE_TOKEN" \
+            RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID="$GDRIVE_FOLDER_ID" \
+              "$RCLONE_BIN" --config /dev/null copyto --checksum -- "$INPUT_FILE" "gdrive:${file_name}"
+            echo "Synced Google Drive file: ${file_name}"
           }
 
           if [[ "${SYNC_ALL_BRANCHES}" == "true" ]]; then
